@@ -109,6 +109,9 @@ func (s *Solver) seedBackward() {
 	}
 	s.basePath = EmptyPath
 	s.baseHash, s.baseRemain = statesHash, remainSum
+	if s.filter {
+		s.rebuildBaseBoxBits(zero)
+	}
 	for _, room := range s.rooms {
 		for _, id := range s.rev[room.Index].endVariants {
 			s.pullVariant(0, zero, room, id)
@@ -133,6 +136,9 @@ func (s *Solver) processTaskBackward(task []uint64) {
 	}
 	s.basePath = PathID(task[len(s.rooms)+1])
 	s.baseHash, s.baseRemain = statesHash, remainSum
+	if s.filter {
+		s.rebuildBaseBoxBits(states)
+	}
 	s.bwd.processed++
 
 	// kanonische Aufgabe (kein Kiste auf dem Eintritts-Feld): der Vorgänger-
@@ -311,6 +317,14 @@ func (s *Solver) emitBackTask(depth uint64, states []uint64, changes []stateChan
 	}
 	key := taskKey(newHash, roomPortal)
 	if old, ok := s.bwd.hash[key]; ok && old>>32 <= depth {
+		return
+	}
+
+	// Aufgaben-Filter (Pull-Regeln + Blocker): kann die Vorwärtssuche diese
+	// Aufgabe beweisbar nie eintragen, wird sie gestrichen - wie vorwärts
+	// NACH dem Hash-Dedup und VOR dem Eintrag (siehe solverblocker.go)
+	if s.filter && !s.checkFilterBackward(states, changes, list[i].room, uint32(roomPortal)) {
+		s.blockedBwd++
 		return
 	}
 

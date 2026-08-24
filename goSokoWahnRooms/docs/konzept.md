@@ -637,11 +637,47 @@ Zustands- und Variantenlisten großer Räume können mehrere Mio Einträge haben
   Benchmark-Idee "tote Einträge doch merken" bleibt notiert). Schalter:
   const UseBlocker in solverblocker.go (Messungen; langfristig dauerhaft an).
   Effekt 202 frisch (Stufen bis 3): identisches Optimum 83/34, 148k Aufgaben
-  verworfen, Hash vorwärts -7%, ~4,7 s statt ~5,3 s - der große Hebel kommt
-  erst mit Milestone 2 (Rückwärts-Blocker: Pull-Spiegelwelt der Regeln,
-  Bx-Filterung der Rückwärtsfront), die bidirektionale Rückwärtsfront ist
-  bisher ungefiltert. Ebenfalls offen: regelbasierte Live-Filter (Freeze/
-  Diagonale/Ziel-Matching, soko/rules*.go liegen schon bereit).
+  verworfen, Hash vorwärts -7%, ~4,7 s statt ~5,3 s (Max' Messung: die
+  Ersparnis wächst mit der Suchtiefe).
+- **M9b - Solver-Blocker rückwärts** ERLEDIGT (2026-08-24): die Rückwärtsfront
+  streicht Aufgaben, die die Vorwärtssuche beweisbar nie eintragen kann
+  (checkBlockerBackward in solverblocker.go, nach dem bwd-Hash-Dedup).
+  Kern: die Rückwärtsseite kennt den konkreten Vorwärts-Erzeuger nicht, wohl
+  aber die Hypothesen-Menge des Viability-Checks aus emitPull (zustands-
+  konkrete Vorgänger-Pushes über die Gruppen-Portale, eine Obermenge der
+  echten Erzeuger) - gestrichen wird erst, wenn JEDE Hypothese an ihrer
+  Nach-Schub-Stellung (memoisiertes Pose-Replay, Aufgaben-Maske) verworfen
+  ist; Kurzschluss beim ersten Überlebenden hält den häufigen Fall bei einem
+  Trie-Check. Kiste auf dem Eintritts-Feld: wie vorwärts exakt (Pose =
+  Eintritts-Feld, Maske korrigiert). Startvarianten als Erzeuger bleiben wie
+  beim Viability-Check außen vor (dieselbe Design-Entscheidung, das Treffen
+  passiert eine Push-Grenze später). Effekt 202 frisch (Stufen bis 3): nur
+  ~6,3k rückwärts verworfen (gegen 148k vorwärts) - strukturell erwartbar:
+  Pulls erzeugen per Konstruktion lösbare Stellungen, echte Deadlock-Muster
+  können rückwärts nie feuern, nur die Bx-Hinterland-Anteile ("vorwärts nie
+  erreichbar") - deren Gewicht wächst mit größeren Stufen aus brute-Caches.
+- **M10 - Regelbasierte Filter im Solver** ERLEDIGT (2026-08-24): brutes
+  soko.Rules komplett eingebunden (const UseRules, Treffer zählen in die
+  Filter-Statistik der Blocker mit; Rules sind blocker-unabhängig, NewRules
+  braucht nur das Feld - jede Solver-Sitzung filtert damit auch ohne Cache).
+  Vorwärts: CheckPush (Freeze-Fixpunkt, Closed-Diagonal, Ziel-Matching) an
+  der Nach-Schub-Stellung der Aufgabe - das Pose-Replay liefert jetzt auch
+  das Zielfeld der zuletzt geschobenen Kiste (Memo-Kodierung Pose+Box);
+  Reihenfolge wie brutes pushAllowed (Blocker vor Regeln). Zwischen-Pushes
+  von Multi-Push-Varianten (nur nach Merges) werden nicht einzeln geprüft -
+  frische 1-Feld-Netze sind damit brute-äquivalent dicht, entgehende
+  Zwischen-Deadlocks kosten nur Filterleistung. Rückwärts: CheckPull
+  (pullDead + Pull-Freeze gegen die Startfelder, spielerunabhängig) je beim
+  Zurückrollen NEU belegter Kistenposition - verlustfrei an der Aufgaben-
+  Grenze, weil ein Pull-Cluster nur durch den Zug einer selbst mit
+  einfrierenden Kiste entsteht (Induktion über die geprüften Basen).
+  WICHTIG: die Masken-Puffer haben brutes boxBits-Länge inkl. Sentinel-Wort
+  ((walkEof+64)/64, siehe parse.go) - die Regel-Fixpunkte indizieren bis
+  walkEof. Effekt 202 frisch: Regeln allein Hash vorwärts -5,4% (443k ->
+  419k), zusammen mit Blocker 150k+6,3k verworfen bei identischem Optimum;
+  rückwärts hat der 202er NULL pull-tote Felder (Debug-Probe) und die
+  raumlokalen bwd.remain-Dijkstras decken das 1-Steiner-Wissen schon ab -
+  der Pull-Anteil braucht Levels mit echtem Pull-Hinterland.
 - **Später**: Kombi-Filter (Button schon in der GUI, disabled): kombinierter
   Optimizer über mehrere gewählte Räume - Merge nur simulieren, um Varianten
   im Verbund auszudünnen, ohne wirklich zu mergen (der frühere

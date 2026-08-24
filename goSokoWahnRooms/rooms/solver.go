@@ -186,15 +186,18 @@ type Solver struct {
 	doneMsg    string
 	err        error
 
-	// Blocker-Filter der Vorwärtssuche (siehe solverblocker.go); nil = kein Filter
-	blk          soko.BlockerCheck
-	blocked      uint64      // vom Blocker verworfene Aufgaben (Statistik)
-	baseBoxBits  []uint64    // Kisten-Bitmaske der Basis-Aufgabe (Wpos-Welt des Levels)
-	boxBitsBuf   []uint64    // Scratch der Kandidaten-Masken
-	poseMemo     [][]uint64  // je Raum, je Variante: Pose nach letztem Push (Kodierung siehe solverblocker.go)
-	poseBoxBuf   []soko.Wpos // Scratch des Pose-Replays
-	baseEntry    soko.Wpos   // Eintritts-Feld der gerade expandierten Aufgabe
-	baseEntryDir byte        // Ankunfts-Richtung der gerade expandierten Aufgabe
+	// Aufgaben-Filter beider Suchrichtungen (siehe solverblocker.go)
+	blk          soko.BlockerCheck // Blocker-Muster des Levels (nil = keine)
+	rules        *soko.Rules       // regelbasierte Filter (nil = keine)
+	filter       bool              // mindestens ein Filter aktiv (Infrastruktur gepflegt)
+	blocked      uint64            // verworfene Vorwärts-Aufgaben (Blocker + Regeln)
+	blockedBwd   uint64            // verworfene Rückwärts-Aufgaben (Blocker + Regeln)
+	baseBoxBits  []uint64          // Kisten-Bitmaske der Basis-Aufgabe (Wpos-Welt des Levels)
+	boxBitsBuf   []uint64          // Scratch der Kandidaten-Masken
+	poseMemo     [][]uint64        // je Raum, je Variante: Pose nach letztem Push (Kodierung siehe solverblocker.go)
+	poseBoxBuf   []soko.Wpos       // Scratch des Pose-Replays
+	baseEntry    soko.Wpos         // Eintritts-Feld der gerade expandierten Aufgabe
+	baseEntryDir byte              // Ankunfts-Richtung der gerade expandierten Aufgabe
 
 	// Basis-Werte der gerade expandierten Aufgabe (einmal O(Räume), die
 	// Kandidaten schreiben sie per Delta fort)
@@ -253,7 +256,15 @@ func NewSolver(n *Network, maxMoves uint32, blk soko.BlockerCheck) (*Solver, err
 	}
 	if UseBlocker && blk != nil {
 		s.blk = blk
-		s.baseBoxBits = make([]uint64, (int(n.Field.WalkEof())+63)/64)
+	}
+	if UseRules {
+		s.rules = soko.NewRules(n.Field)
+	}
+	if s.blk != nil || s.rules != nil {
+		s.filter = true
+		// Länge inkl. Sentinel-Wort wie Field.boxBits (parse.go) - die
+		// Regel-Fixpunkte indizieren bis walkEof
+		s.baseBoxBits = make([]uint64, (int(n.Field.WalkEof())+64)/64)
 		s.poseMemo = make([][]uint64, len(s.rooms))
 		for i, room := range s.rooms {
 			s.poseMemo[i] = make([]uint64, room.Variants.Count())
@@ -337,7 +348,7 @@ func NewSolver(n *Network, maxMoves uint32, blk soko.BlockerCheck) (*Solver, err
 	// Vorwärts-Saat: Spieler startet im Startraum, alle Startvarianten
 	s.basePath = EmptyPath
 	s.baseHash, s.baseRemain, s.baseNonZero = statesHash, lower, nonZero
-	if s.blk != nil {
+	if s.filter {
 		s.baseEntry = n.Field.InitPlayer() // Startvarianten: kein Ankunfts-Push möglich
 		s.rebuildBaseBoxBits(states)
 	}
@@ -589,7 +600,7 @@ func (s *Solver) processTask(task []uint64) {
 	s.baseHash, s.baseRemain, s.baseNonZero = statesHash, remainSum, nonZero
 
 	room := s.rooms[roomPortal>>32]
-	if s.blk != nil {
+	if s.filter {
 		ip := room.Incoming[uint32(roomPortal)]
 		s.baseEntry, s.baseEntryDir = ip.To, ip.Dir
 		s.rebuildBaseBoxBits(states)
@@ -810,11 +821,12 @@ func (s *Solver) emitPush(d uint32, states []uint64, list []chainStep, i int32) 
 		return
 	}
 
-	// Blocker-Filter: beweisbar tote Stellungen entstehen gar nicht erst.
-	// Bewusst NACH dem Hash-Dedup (der Check ist teurer als der Lookup) und
-	// VOR dem Hash-Eintrag (tote Stellungen kosten keinen Speicher, dafür
-	// wird ein Wieder-Erreichen erneut geprüft - siehe solverblocker.go)
-	if s.blk != nil && !s.checkBlockerForward(states, changes, list, i, op, boxOnEntry) {
+	// Aufgaben-Filter (Blocker + Regeln): beweisbar tote Stellungen entstehen
+	// gar nicht erst. Bewusst NACH dem Hash-Dedup (der Check ist teurer als
+	// der Lookup) und VOR dem Hash-Eintrag (tote Stellungen kosten keinen
+	// Speicher, dafür wird ein Wieder-Erreichen erneut geprüft - siehe
+	// solverblocker.go)
+	if s.filter && !s.checkFilterForward(states, changes, list, i, op, boxOnEntry) {
 		s.blocked++
 		return
 	}
@@ -896,8 +908,8 @@ func (s *Solver) Status() string {
 			tools.FormatInt(s.fwd.processed+s.bwd.processed),
 			tools.FormatInt(s.fwd.skipped+s.bwd.skipped),
 			tools.FormatInt(len(s.fwd.hash)+len(s.bwd.hash)))
-		if s.blk != nil {
-			fmt.Fprintf(&b, "\nblocker verworfen: %s aufgaben", tools.FormatInt(s.blocked))
+		if s.filter {
+			fmt.Fprintf(&b, "\nfilter verworfen: %s+%s aufgaben", tools.FormatInt(s.blocked), tools.FormatInt(s.blockedBwd))
 		}
 		if s.collisions > 0 {
 			fmt.Fprintf(&b, "\nhash-kollisionen verworfen: %s", tools.FormatInt(s.collisions))
@@ -915,8 +927,8 @@ func (s *Solver) Status() string {
 	fmt.Fprintf(&b, "\nhash %s - offen %s+%s",
 		tools.FormatInt(len(s.fwd.hash)+len(s.bwd.hash)),
 		tools.FormatInt(s.openTasks(&s.fwd)), tools.FormatInt(s.openTasks(&s.bwd)))
-	if s.blk != nil {
-		fmt.Fprintf(&b, "\nblocker verworfen: %s", tools.FormatInt(s.blocked))
+	if s.filter {
+		fmt.Fprintf(&b, "\nfilter verworfen: %s+%s", tools.FormatInt(s.blocked), tools.FormatInt(s.blockedBwd))
 	}
 	if s.best != nil {
 		rest := int(s.best.Moves) - s.fwd.depth - s.bwd.depth

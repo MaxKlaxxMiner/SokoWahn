@@ -261,9 +261,9 @@ func TestSolve202FreshBlocker(t *testing.T) {
 	if s.blocked == 0 {
 		t.Error("blocker hat keine einzige aufgabe verworfen - filter wirkungslos?")
 	}
-	t.Logf("202 frisch mit blocker: %d moves / %d pushes - hash %d+%d, verarbeitet %d+%d (übersprungen %d+%d), blocker verworfen %d",
+	t.Logf("202 frisch mit blocker: %d moves / %d pushes - hash %d+%d, verarbeitet %d+%d (übersprungen %d+%d), blocker verworfen %d+%d",
 		sol.Moves, sol.Pushes, len(s.fwd.hash), len(s.bwd.hash),
-		s.fwd.processed, s.bwd.processed, s.fwd.skipped, s.bwd.skipped, s.blocked)
+		s.fwd.processed, s.bwd.processed, s.fwd.skipped, s.bwd.skipped, s.blocked, s.blockedBwd)
 }
 
 // Vanilla (Optimum 230 Züge / 97 Pushes, brute: 8,7 Mio. Knoten) läuft NICHT
