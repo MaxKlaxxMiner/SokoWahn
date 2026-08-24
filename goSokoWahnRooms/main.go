@@ -121,6 +121,7 @@ func main() {
 		openBrowser(url)
 	}
 	server := web.New(network, title)
+	server.EnableBlocker() // Blocker-Stufenbau im Hintergrund (Cache in temp/, geteilt mit brute)
 	if webInfo != nil && webInfo.BestMoves > 0 {
 		server.SetBestMoves(webInfo.BestMoves) // füllt das max-moves-Feld der GUI vor
 	}

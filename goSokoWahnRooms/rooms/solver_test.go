@@ -3,13 +3,14 @@ package rooms
 import (
 	"testing"
 
+	"goSokoWahnRooms/blocker"
 	"goSokoWahnRooms/maps"
 )
 
 // treibt eine Solver-Suche bis zum Ende und liefert die Lösung
 func runSolver(t *testing.T, n *Network, maxMoves uint32) *Solution {
 	t.Helper()
-	s, err := NewSolver(n, maxMoves)
+	s, err := NewSolver(n, maxMoves, nil)
 	if err != nil {
 		t.Fatal("new solver:", err)
 	}
@@ -73,7 +74,7 @@ func TestSolveAfterMerge(t *testing.T) {
 	// bietet die Lösung sofort an, ohne ersten Bulk)
 	n2 := buildNetwork(t, mapTwoBox)
 	fullMerge(t, n2)
-	s, err := NewSolver(n2, 0)
+	s, err := NewSolver(n2, 0, nil)
 	if err != nil {
 		t.Fatal("new solver:", err)
 	}
@@ -88,7 +89,7 @@ func TestSolveAfterMerge(t *testing.T) {
 // erst der nächste Step geht die nächste Zeile an
 func TestSolveStepDepthBound(t *testing.T) {
 	n := buildNetwork(t, mapTwoBox)
-	s, err := NewSolver(n, 0)
+	s, err := NewSolver(n, 0, nil)
 	if err != nil {
 		t.Fatal("new solver:", err)
 	}
@@ -128,7 +129,7 @@ func TestSolveDirModes(t *testing.T) {
 			DirForward: "vorwärts", DirBackward: "rückwärts", DirAuto: "auto",
 		} {
 			n := buildNetwork(t, tc.m)
-			s, err := NewSolver(n, 0)
+			s, err := NewSolver(n, 0, nil)
 			if err != nil {
 				t.Fatal("new solver:", err)
 			}
@@ -154,7 +155,7 @@ func TestSolveDirModes(t *testing.T) {
 func TestSolveBudgetBackward(t *testing.T) {
 	for _, mode := range []DirMode{DirBackward, DirAuto} {
 		n := buildNetwork(t, mapTwoBox)
-		s, err := NewSolver(n, 8)
+		s, err := NewSolver(n, 8, nil)
 		if err != nil {
 			t.Fatal("new solver:", err)
 		}
@@ -179,13 +180,48 @@ func TestSolveBudget(t *testing.T) {
 	}
 }
 
+// Solver mit Blocker auf den kleinen Leveln (voller Stufenbau, läuft in
+// jedem Testlauf): alle Richtungs-Modi müssen dieselben Optima liefern wie
+// ungefiltert - deckt auch die Rand-Semantik ab (Kiste auf dem Eintritts-Feld,
+// Ankunfts-Push, Pose-Replay; siehe solverblocker.go)
+func TestSolveFreshBlockerSmall(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		m     string
+		moves uint32
+	}{
+		{"mini", mapMini, 1},
+		{"twopush", mapTwoPush, 2},
+		{"twobox", mapTwoBox, 9},
+		{"200", maps.Map200, 78},
+	} {
+		n := buildNetwork(t, tc.m)
+		blk := blocker.New(n.Field, "")
+		for blk.Next(1000000000) {
+		}
+		for _, mode := range []DirMode{DirForward, DirBackward, DirAuto} {
+			s, err := NewSolver(n, 0, blk)
+			if err != nil {
+				t.Fatal("new solver:", err)
+			}
+			s.SetDirMode(mode)
+			for !s.Step(100000) {
+			}
+			if err := s.Err(); err != nil {
+				t.Fatalf("%s mode %d: %v", tc.name, mode, err)
+			}
+			checkSolution(t, n, s.Solution(), tc.moves)
+		}
+	}
+}
+
 // Level 202 frisch (1-Feld-Räume, ganz ohne Mergen): Optimum 83 Züge
 // (aenigma "soko 03", siehe maps.Map202) - der Anker des Solvers
 // (bidirektionale Automatik ~6 s; rein vorwärts waren es ~21 s)
 func TestSolve202Fresh(t *testing.T) {
 	skipAnker(t)
 	n := buildNetwork(t, maps.Map202)
-	s, err := NewSolver(n, 0)
+	s, err := NewSolver(n, 0, nil)
 	if err != nil {
 		t.Fatal("new solver:", err)
 	}
@@ -199,6 +235,35 @@ func TestSolve202Fresh(t *testing.T) {
 	t.Logf("202 frisch: %d moves / %d pushes - hash %d+%d, verarbeitet %d+%d (übersprungen %d+%d)",
 		sol.Moves, sol.Pushes, len(s.fwd.hash), len(s.bwd.hash),
 		s.fwd.processed, s.bwd.processed, s.fwd.skipped, s.bwd.skipped)
+}
+
+// Level 202 frisch MIT Blocker (Stufen bis 3 Kisten, wie der Init-Bau der
+// GUI): identisches Optimum bei kleinerer Vorwärts-Front - der Anker des
+// Solver-Blocker-Filters (Milestone 1: nur vorwärts, siehe solverblocker.go)
+func TestSolve202FreshBlocker(t *testing.T) {
+	skipAnker(t)
+	n := buildNetwork(t, maps.Map202)
+	blk := blocker.New(n.Field, "")
+	for len(blk.GetStats().Stages) < 3 && blk.Next(1000000000) {
+	}
+	blk.Abort() // Arbeitszustand freigeben, fertige Stufen bleiben aktiv
+	s, err := NewSolver(n, 0, blk)
+	if err != nil {
+		t.Fatal("new solver:", err)
+	}
+	for !s.Step(100000) {
+	}
+	if err := s.Err(); err != nil {
+		t.Fatal("solver:", err)
+	}
+	sol := s.Solution()
+	checkSolution(t, n, sol, 83)
+	if s.blocked == 0 {
+		t.Error("blocker hat keine einzige aufgabe verworfen - filter wirkungslos?")
+	}
+	t.Logf("202 frisch mit blocker: %d moves / %d pushes - hash %d+%d, verarbeitet %d+%d (übersprungen %d+%d), blocker verworfen %d",
+		sol.Moves, sol.Pushes, len(s.fwd.hash), len(s.bwd.hash),
+		s.fwd.processed, s.bwd.processed, s.fwd.skipped, s.bwd.skipped, s.blocked)
 }
 
 // Vanilla (Optimum 230 Züge / 97 Pushes, brute: 8,7 Mio. Knoten) läuft NICHT

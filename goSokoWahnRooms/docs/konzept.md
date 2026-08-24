@@ -616,9 +616,38 @@ Zustands- und Variantenlisten großer Räume können mehrere Mio Einträge haben
   Ausbaustufen (offen): Snapshots als Verweis-Listen auf Bibliotheks-Räume;
   Min-Züge-Atlas (Minima disjunkter Geometrien sind addierbar - beste
   disjunkte Überdeckung als externe Rest-Schranke für OptimizeRooms).
-- **Später**: Optimizer bestehender Lösungen, Lösungshilfe, ProfileFilter-Ideen
-  (Merge-Simulation, Nachbarraum-Scans); M5 (Automerge) und M6 (Path-Mapping)
-  siehe oben, beide noch offen.
+- **M9 - Solver-Blocker vorwärts** ERLEDIGT (2026-08-24, Max' Diagnose "der
+  Rooms-Solver ist gegen brute ineffizient, naheliegend fehlt der Blocker"):
+  brutes Blocker-Muster filtern die Vorwärtssuche des Rooms-Solvers. Die
+  Pakete blocker/ und solver/ (PosTable/DepthList-Infrastruktur) sowie die
+  soko-Rules sind byte-treu aus brute kopiert (nur Import-Pfade; bewusste
+  Abweichungen: keine xsync-Abhängigkeit, keine Tests mit brutes
+  Suchmaschine) - Cache-Format und FieldCrc-Schlüssel sind identisch,
+  temp/blocker_x*.gz ist zwischen beiden Programmen frei tauschbar (große
+  Stufen generiert brute, rooms lädt sie einfach mit). Beim Level-Init baut
+  eine stille Hintergrund-Goroutine bis zur 3-Kisten-Stufe (web/blocker.go),
+  der Solver-Start wartet im Zweifel darauf. Semantik-Kern (solverblocker.go):
+  CheckAllowed verlangt eine NACH-SCHUB-Stellung (bedingte Kill-Regel),
+  Aufgaben sind aber Nach-LAUF-Stellungen - geprüft wird deshalb die Stellung
+  unmittelbar nach dem letzten physischen Push (Kisten identisch, Pose per
+  memoisiertem Replay des Varianten-Laufwegs; Ausnahme Kiste auf dem
+  Eintritts-Feld: physisch schon weitergerückt, Pose = Eintritts-Feld,
+  Maske korrigiert). Der Check läuft NACH dem Hash-Dedup und VOR dem
+  Hash-Eintrag - tote Stellungen kosten keinen Speicher (Max' Entscheidung;
+  Benchmark-Idee "tote Einträge doch merken" bleibt notiert). Schalter:
+  const UseBlocker in solverblocker.go (Messungen; langfristig dauerhaft an).
+  Effekt 202 frisch (Stufen bis 3): identisches Optimum 83/34, 148k Aufgaben
+  verworfen, Hash vorwärts -7%, ~4,7 s statt ~5,3 s - der große Hebel kommt
+  erst mit Milestone 2 (Rückwärts-Blocker: Pull-Spiegelwelt der Regeln,
+  Bx-Filterung der Rückwärtsfront), die bidirektionale Rückwärtsfront ist
+  bisher ungefiltert. Ebenfalls offen: regelbasierte Live-Filter (Freeze/
+  Diagonale/Ziel-Matching, soko/rules*.go liegen schon bereit).
+- **Später**: Kombi-Filter (Button schon in der GUI, disabled): kombinierter
+  Optimizer über mehrere gewählte Räume - Merge nur simulieren, um Varianten
+  im Verbund auszudünnen, ohne wirklich zu mergen (der frühere
+  RoomProfileFilter-Platzhalter, Max' "virtuelles Merge+Optimize", 2026-08-24).
+  Außerdem: Optimizer bestehender Lösungen, Lösungshilfe, Nachbarraum-Scans;
+  M5 (Automerge) und M6 (Path-Mapping) siehe oben, beide noch offen.
 
 ## 8. Tests ohne C#-Orakel
 

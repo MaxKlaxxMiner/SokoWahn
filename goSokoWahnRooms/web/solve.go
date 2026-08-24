@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"goSokoWahnRooms/rooms"
+	"goSokoWahnRooms/soko"
 	"goSokoWahnRooms/tools"
 )
 
@@ -100,8 +101,38 @@ func (s *Server) solveJob(maxMoves uint32, cmd chan solveCommand) {
 		s.solveMu.Unlock()
 	}()
 
+	// Blocker des Levels abholen (Hintergrundbau vom Level-Init, siehe
+	// blocker.go); läuft er noch, wird gewartet - abbrechbar über Esc/Stop
+	var blk soko.BlockerCheck
+	if rooms.UseBlocker {
+		s.mu.RLock()
+		crc := uint64(s.network.Field.FieldCrc())
+		s.mu.RUnlock()
+		if build, ok := s.blocker.get(crc); ok {
+		wait:
+			for {
+				select {
+				case <-build.done:
+					break wait
+				case c := <-cmd:
+					if c.Stop {
+						s.progress.finish("Solve abgebrochen (warten auf blocker)", nil)
+						return
+					}
+				case <-time.After(200 * time.Millisecond):
+					if s.progress.stopRequested() {
+						s.progress.finish("Solve abgebrochen (warten auf blocker)", nil)
+						return
+					}
+					s.progress.report("[pause]\nsolve: warte auf blocker-stufenbau...", nil)
+				}
+			}
+			blk = build.check()
+		}
+	}
+
 	s.mu.RLock()
-	solver, err := rooms.NewSolver(s.network, maxMoves)
+	solver, err := rooms.NewSolver(s.network, maxMoves, blk)
 	if err != nil {
 		s.mu.RUnlock()
 		s.progress.finish("", err)

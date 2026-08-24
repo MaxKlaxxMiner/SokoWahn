@@ -14,6 +14,29 @@ func (f *Field) SetBlocker(blocker BlockerCheck) {
 	f.blocker = blocker
 }
 
+// setzt den optionalen regelbasierten Live-Deadlock-Filter der Vorwärtssuche
+// (CheckPush verwirft beweisbar unlösbare Stellungen, nil = kein Filter).
+// Für die Rückwärtssuche gibt es den getrennten Hook SetRulesBackward.
+func (f *Field) SetRules(rules *Rules) {
+	f.rules = rules
+}
+
+// gibt den gesetzten Vorwärts-Regel-Filter zurück (nil = keiner)
+func (f *Field) Rules() *Rules {
+	return f.rules
+}
+
+// prüft Blocker und Regel-Filter für die gerade ausgeführte Schub-Stellung
+// (p2 = neue Position der geschobenen Kiste); die Regeln laufen nur hinter
+// dem Blocker
+func (f *Field) pushAllowed(p2 Wpos) bool {
+	blockerOK := f.blocker == nil || f.blocker.CheckAllowed(f.player, f.boxBits)
+	if f.rules == nil {
+		return blockerOK
+	}
+	return blockerOK && f.rules.CheckPush(f.player, p2, f.boxBits)
+}
+
 // sucht alle Stellungen, welche durch einen einzelnen Kistenschub erreichbar sind
 // (Spieler flutet alle erreichbaren Felder, an jeder Kiste wird der Schub geprüft)
 func (f *Field) SearchVariantsForward(result []State) []State {
@@ -111,7 +134,7 @@ func (f *Field) pushVariantHorizontal(result []State, p, p2 Wpos, box uint32, pD
 	f.boxes[box] = p2                                       // neue Kistenposition merken
 	f.boxBitClear(p)
 	f.boxBitSet(p2)
-	if f.blocker == nil || f.blocker.CheckAllowed(f.player, f.boxBits) {
+	if f.pushAllowed(p2) {
 		result = f.AppendGetState(result)                   // Stellung einsammeln
 	}
 	f.wposToBoxes[p], f.wposToBoxes[p2] = box, f.boxCount   // Kiste wieder zurück schieben
@@ -135,7 +158,7 @@ func (f *Field) pushVariantVertical(result []State, p, p2 Wpos, box uint32, pDep
 	} else {
 		f.sortBoxesDown(box)                                // Kisten sortieren (Index ist größer geworden)
 	}
-	if f.blocker == nil || f.blocker.CheckAllowed(f.player, f.boxBits) {
+	if f.pushAllowed(p2) {
 		result = f.AppendGetState(result)                   // Stellung einsammeln
 	}
 	box = f.wposToBoxes[p2]                                 // Kisten-Nummer erneut abfragen (kann sich durch Sortierung geändert haben)

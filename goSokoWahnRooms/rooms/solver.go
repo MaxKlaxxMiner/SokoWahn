@@ -186,12 +186,22 @@ type Solver struct {
 	doneMsg    string
 	err        error
 
+	// Blocker-Filter der Vorwärtssuche (siehe solverblocker.go); nil = kein Filter
+	blk          soko.BlockerCheck
+	blocked      uint64      // vom Blocker verworfene Aufgaben (Statistik)
+	baseBoxBits  []uint64    // Kisten-Bitmaske der Basis-Aufgabe (Wpos-Welt des Levels)
+	boxBitsBuf   []uint64    // Scratch der Kandidaten-Masken
+	poseMemo     [][]uint64  // je Raum, je Variante: Pose nach letztem Push (Kodierung siehe solverblocker.go)
+	poseBoxBuf   []soko.Wpos // Scratch des Pose-Replays
+	baseEntry    soko.Wpos   // Eintritts-Feld der gerade expandierten Aufgabe
+	baseEntryDir byte        // Ankunfts-Richtung der gerade expandierten Aufgabe
+
 	// Basis-Werte der gerade expandierten Aufgabe (einmal O(Räume), die
 	// Kandidaten schreiben sie per Delta fort)
-	basePath   PathID
-	baseHash   uint64 // XOR der stateMix aller Räume
-	baseRemain uint64 // Summe der Untergrenzen der aktiven Richtung
-	baseNonZero int   // Anzahl ungelöster Räume (nur vorwärts genutzt)
+	basePath    PathID
+	baseHash    uint64 // XOR der stateMix aller Räume
+	baseRemain  uint64 // Summe der Untergrenzen der aktiven Richtung
+	baseNonZero int    // Anzahl ungelöster Räume (nur vorwärts genutzt)
 
 	// Dedup der Lauf-Expansion: je Raum und Variante die billigste Ankunft
 	// der AKTUELLEN Aufgabe (gen<<32|moves; der Generationszähler erspart
@@ -209,8 +219,10 @@ type Solver struct {
 // NewSolver initialisiert die Suche auf dem aktuellen Netzwerk-Stand
 // (maxMoves > 0 = hartes Budget) und trägt die Start-Aufgaben beider
 // Richtungen ein (rückwärts zuerst, damit die Vorwärts-Saat Blitz-Treffen
-// über den Gegen-Hash sofort erkennt)
-func NewSolver(n *Network, maxMoves uint32) (*Solver, error) {
+// über den Gegen-Hash sofort erkennt). blk filtert die Vorwärtssuche mit den
+// Blocker-Mustern des Levels (nil = kein Filter; muss auf demselben
+// Feld-Layout gebaut sein, die Cache-Bindung über den FieldCrc sichert das)
+func NewSolver(n *Network, maxMoves uint32, blk soko.BlockerCheck) (*Solver, error) {
 	var startRoom *Room
 	for _, room := range n.Rooms {
 		if room.StartVariantCount > 0 {
@@ -238,6 +250,14 @@ func NewSolver(n *Network, maxMoves uint32) (*Solver, error) {
 	s.visited = make([][]uint64, len(s.rooms))
 	for i, room := range s.rooms {
 		s.visited[i] = make([]uint64, room.Variants.Count())
+	}
+	if UseBlocker && blk != nil {
+		s.blk = blk
+		s.baseBoxBits = make([]uint64, (int(n.Field.WalkEof())+63)/64)
+		s.poseMemo = make([][]uint64, len(s.rooms))
+		for i, room := range s.rooms {
+			s.poseMemo[i] = make([]uint64, room.Variants.Count())
+		}
 	}
 	// Portal-Kanonisierung: je Eintritts-Feld (To) das kleinste Portal als
 	// Vertreter, die Gruppe sammelt alle Kanten zum selben Feld
@@ -317,6 +337,10 @@ func NewSolver(n *Network, maxMoves uint32) (*Solver, error) {
 	// Vorwärts-Saat: Spieler startet im Startraum, alle Startvarianten
 	s.basePath = EmptyPath
 	s.baseHash, s.baseRemain, s.baseNonZero = statesHash, lower, nonZero
+	if s.blk != nil {
+		s.baseEntry = n.Field.InitPlayer() // Startvarianten: kein Ankunfts-Push möglich
+		s.rebuildBaseBoxBits(states)
+	}
 	s.resolveTask(0, states, EmptyPath, startRoom, NoPortal)
 
 	// Steht das Ergebnis schon nach der Saat fest (z.B. nach einem Voll-Merge:
@@ -565,6 +589,11 @@ func (s *Solver) processTask(task []uint64) {
 	s.baseHash, s.baseRemain, s.baseNonZero = statesHash, remainSum, nonZero
 
 	room := s.rooms[roomPortal>>32]
+	if s.blk != nil {
+		ip := room.Incoming[uint32(roomPortal)]
+		s.baseEntry, s.baseEntryDir = ip.To, ip.Dir
+		s.rebuildBaseBoxBits(states)
+	}
 	s.fwd.processed++
 	s.resolveTask(uint32(s.fwd.depth), states, PathID(task[len(s.rooms)+1]), room, uint32(roomPortal))
 }
@@ -770,13 +799,23 @@ func (s *Solver) emitPush(d uint32, states []uint64, list []chainStep, i int32) 
 	// des Eintritts-Feldes (Ankünfte über verschiedene Kanten sind dieselbe
 	// physische Stellung) - AUSSER eine Kiste liegt auf dem Feld, dann ist
 	// die Ankunfts-Richtung semantisch und die Kante bleibt im Schlüssel
+	boxOnEntry := stateHasBox(toRoom, cur(toRoom.Index), op.To)
 	portalIdx := uint64(op.Index)
-	if !stateHasBox(toRoom, cur(toRoom.Index), op.To) {
+	if !boxOnEntry {
 		portalIdx = uint64(s.canonPortal[toRoom.Index][op.Index])
 	}
 	roomPortal := uint64(toRoom.Index)<<32 | portalIdx
 	k := taskKey(newHash, roomPortal)
 	if old, ok := s.fwd.hash[k]; ok && old>>32 <= endMoves {
+		return
+	}
+
+	// Blocker-Filter: beweisbar tote Stellungen entstehen gar nicht erst.
+	// Bewusst NACH dem Hash-Dedup (der Check ist teurer als der Lookup) und
+	// VOR dem Hash-Eintrag (tote Stellungen kosten keinen Speicher, dafür
+	// wird ein Wieder-Erreichen erneut geprüft - siehe solverblocker.go)
+	if s.blk != nil && !s.checkBlockerForward(states, changes, list, i, op, boxOnEntry) {
+		s.blocked++
 		return
 	}
 
@@ -857,6 +896,9 @@ func (s *Solver) Status() string {
 			tools.FormatInt(s.fwd.processed+s.bwd.processed),
 			tools.FormatInt(s.fwd.skipped+s.bwd.skipped),
 			tools.FormatInt(len(s.fwd.hash)+len(s.bwd.hash)))
+		if s.blk != nil {
+			fmt.Fprintf(&b, "\nblocker verworfen: %s aufgaben", tools.FormatInt(s.blocked))
+		}
 		if s.collisions > 0 {
 			fmt.Fprintf(&b, "\nhash-kollisionen verworfen: %s", tools.FormatInt(s.collisions))
 		}
@@ -873,6 +915,9 @@ func (s *Solver) Status() string {
 	fmt.Fprintf(&b, "\nhash %s - offen %s+%s",
 		tools.FormatInt(len(s.fwd.hash)+len(s.bwd.hash)),
 		tools.FormatInt(s.openTasks(&s.fwd)), tools.FormatInt(s.openTasks(&s.bwd)))
+	if s.blk != nil {
+		fmt.Fprintf(&b, "\nblocker verworfen: %s", tools.FormatInt(s.blocked))
+	}
 	if s.best != nil {
 		rest := int(s.best.Moves) - s.fwd.depth - s.bwd.depth
 		fmt.Fprintf(&b, "\nbeste lösung: %s züge / %s pushes (rest-beweis %s)",

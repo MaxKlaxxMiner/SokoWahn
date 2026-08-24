@@ -33,6 +33,10 @@ type Server struct {
 	// damit Kommandos nicht hinter den Netzwerk-Sperren warten
 	solveMu  sync.Mutex
 	solveCmd chan solveCommand
+
+	// Blocker-Hintergrundbau je Level (siehe blocker.go; aktiv erst nach
+	// EnableBlocker - Tests und CLI bleiben blocker-frei)
+	blocker blockerManager
 }
 
 func New(network *rooms.Network, title string) *Server {
@@ -118,6 +122,7 @@ func (s *Server) swapNetwork(network *rooms.Network, title string, bestMoves int
 	s.bestMoves = bestMoves
 	s.solution = nil // die Lösung gehört zum alten Level
 	s.levelSeq++
+	s.blocker.start(network.Field) // Blocker-Hintergrundbau (nur nach EnableBlocker)
 }
 
 // kapselt einen Handler unter der Lesesperre: das Netzwerk bleibt für die ganze
