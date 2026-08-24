@@ -678,6 +678,27 @@ Zustands- und Variantenlisten großer Räume können mehrere Mio Einträge haben
   rückwärts hat der 202er NULL pull-tote Felder (Debug-Probe) und die
   raumlokalen bwd.remain-Dijkstras decken das 1-Steiner-Wissen schon ab -
   der Pull-Anteil braucht Levels mit echtem Pull-Hinterland.
+- **M11 - Späte Dedup** ERLEDIGT (2026-08-24, Max' Speicher-Konzept): der
+  Solver-Hash bekommt Einträge erst beim VERARBEITEN einer Aufgabe (const
+  LateDedup in solver.go, klassischer Modus als Vergleich schaltbar) - er
+  enthält damit nur Abgearbeitete statt des kompletten Erzeugungs-Vorlaufs,
+  Duplikate wandern in die Tiefenlisten (sequenziell, perspektivisch
+  Disk-Spill; nur der Hash braucht Random Access im RAM). Die Aufgaben
+  führen ihren Schlüssel in der Liste mit (taskSize+1), der Duplikat-Skip
+  beim Abholen ist damit ein reiner Lookup. Beweis-Zutaten (Kommentar am
+  LateDedup-Schalter): Nachbar-Grenzen-Argument über die Erzeugen-Lookups
+  gegen den Gegen-Hash plus SAAT-ANKER (Erzeugnisse beider Saaten werden
+  immer sofort eingetragen, mit seedRefFlag markiert, damit die eigene
+  Verarbeitung sie nicht als Duplikat verwirft - deckt die reinen
+  Richtungs-Modi und die Rand-Naht; die DirModes-Tests validieren das).
+  Treffen werden weiterhin früh gemeldet (Erzeugen-Lookup, Max' Punkt "die
+  Prüfsumme kann man trotzdem berechnen und in der Gegentabelle treffen").
+  Effekt 202 frisch: Hash 419k+745k -> 189k+375k (Faktor ~2,2), Laufzeit
+  aber ~21 s statt ~5 s - auf dem fein-portaligen frischen Netz zahlen 6,5M
+  Rückwärts-Duplikate volle Erzeugungskosten (Pfad-Materialisierung, Filter
+  je Kopie). Auf gemergten Netzen (kleine Listen-Einträge, weniger
+  Auffächerung) ist der Trade erwartbar günstiger - Max misst; der Schalter
+  entscheidet, bis Disk-Spill der Listen den RAM-Gewinn voll auszahlt.
 - **Später**: Kombi-Filter (Button schon in der GUI, disabled): kombinierter
   Optimizer über mehrere gewählte Räume - Merge nur simulieren, um Varianten
   im Verbund auszudünnen, ohne wirklich zu mergen (der frühere

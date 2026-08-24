@@ -48,14 +48,15 @@ import (
 // Restkosten-Schranke gegen das Budget (max moves bzw. beste bekannte Lösung
 // minus 1), Aufgaben darüber entstehen gar nicht erst.
 //
-// Speicher-/Tempo-Design (profiliert am frischen 202er): der Hash prüft
-// schon beim ERZEUGEN einer Aufgabe (nicht erst beim Abholen), sonst
-// bestehen die Tiefenlisten zu >80% aus Duplikaten; Hash und Heuristik
-// werden per Delta aus der Basis-Aufgabe fortgeschrieben (O(geänderte Räume)
-// statt O(alle Räume) je Kandidat, der XOR-Hash über die Raum-Zustände macht
-// das möglich); Laufwege werden erst beim Eintragen einer akzeptierten
-// Aufgabe materialisiert (die Lauf-Expansion merkt sich nur Vorgänger-
-// Indizes - abgelehnte Ketten kosten keine PathStore-Knoten).
+// Speicher-/Tempo-Design (profiliert am frischen 202er): den Zeitpunkt des
+// Hash-Dedups wählt LateDedup (siehe dort - Standard: beim Verarbeiten, der
+// Hash bleibt klein und die Listen tragen die Duplikate; klassisch: beim
+// Erzeugen, sonst bestünden die Tiefenlisten zu >80% aus Duplikaten); Hash
+// und Heuristik werden per Delta aus der Basis-Aufgabe fortgeschrieben
+// (O(geänderte Räume) statt O(alle Räume) je Kandidat, der XOR-Hash über
+// die Raum-Zustände macht das möglich); Laufwege werden erst beim Eintragen
+// einer akzeptierten Aufgabe materialisiert (die Lauf-Expansion merkt sich
+// nur Vorgänger-Indizes - abgelehnte Ketten kosten keine PathStore-Knoten).
 //
 // Der Solver ist ein schrittbarer Zustandsautomat: Step(n) verarbeitet
 // bis zu n Aufgaben, die Interaktivität (Bulk/Auto/Stop wie in brute)
@@ -78,6 +79,51 @@ const (
 	DirForward                 // nur vorwärts
 	DirBackward                // nur rückwärts
 )
+
+// Späte Dedup (M11, Max' Speicher-Konzept 2026-08-24): der Hash bekommt
+// Einträge erst beim VERARBEITEN einer Aufgabe, nicht beim Erzeugen - er
+// enthält damit nur die tatsächlich abgearbeiteten Stellungen statt des
+// kompletten Erzeugungs-Vorlaufs (der bei langen Varianten viele Tiefen
+// vorausläuft; Messung 201: 14,1M Hash bei 24,8M offenen Aufgaben).
+// Duplikate wandern dafür ungeprüft in die Tiefenlisten und sterben erst
+// beim Abholen (BFS-Ordnung: die erste verarbeitete Kopie ist die billigste).
+// Die Listen sind sequenziell und dürfen groß werden (perspektivisch
+// Disk-Spill wie brute) - nur der Hash braucht Random Access im RAM.
+// Der Optimalitäts-Beweis (Abbruch bei Vorwärts- + Rückwärts-Abarbeitungs-
+// tiefe > Limit) bleibt gültig, braucht aber zwei Zutaten:
+//   - Nachbar-Grenzen-Argument: sei G(t_j) die tiefste vorwärts VERARBEITETE
+//     Push-Grenze einer hypothetischen Lösung <= Limit. Ihr Nachfolger
+//     G(t_j+1) hat Restweg <= Rückwärtstiefe-1 und ist rückwärts verarbeitet
+//     (die Rückwärts-Kette von der Saat bis dorthin besteht aus lauter noch
+//     kleineren Restwegen). Je nach zeitlicher Reihenfolge meldet entweder
+//     die Rückwärts-Verarbeitung von G(t_j+1) beim ERZEUGEN des Vorgängers
+//     G(t_j) den Treffer (Lookup findet die Vorwärts-Verarbeitung), oder die
+//     Vorwärts-Verarbeitung von G(t_j) beim ERZEUGEN des Nachfolgers
+//     G(t_j+1) (Lookup findet die Rückwärts-Verarbeitung).
+//   - SAAT-ANKER: hat eine Front noch GAR keine Grenze der Lösung
+//     verarbeitet (reine Gegenrichtungs-Suche, Taste 1/2, oder die Naht
+//     liegt ganz am Rand), existiert kein solches Paar - dafür werden die
+//     Erzeugnisse beider Saaten IMMER sofort eingetragen (winzige Menge),
+//     markiert mit seedRefFlag, damit ihre eigene spätere Verarbeitung sie
+//     nicht als Duplikat verwirft. Die Gegenfront trifft sie beim Erzeugen
+//     (exakt das alte Design-Argument "die Rückwärtsfront trifft die
+//     Push-Nachfolger der Saat").
+//
+// Treffen werden zudem früh erkannt, weil das Erzeugen weiterhin im
+// Gegen-Hash nachschlägt (der reicht nur weniger tief in die Gegenseite).
+// Die Filter (Blocker/Regeln) bleiben beim Erzeugen - sie hängen am
+// Erzeugungs-Kontext der Variante und halten die Listen sauber; sie laufen
+// dafür je Duplikat.
+// false = klassisch (Hash-Dedup beim Erzeugen, kleinere Listen, großer Hash).
+const LateDedup = true
+
+// Markierung eines Saat-Eintrags im gepackten Hash-Wert (nur LateDedup):
+// erzeugt, aber noch nicht verarbeitet - die eigene Verarbeitung erkennt
+// sich daran und läuft durch, statt sich als Duplikat zu verwerfen
+const seedRefFlag = uint64(1) << 63
+
+// Tiefe eines gepackten Hash-Eintrags (ohne das Saat-Flag)
+func refDepth(ref uint64) uint64 { return (ref &^ seedRefFlag) >> 32 }
 
 // Budget-Sentinel: kein Move-Limit gesetzt
 const solveNoBudget = ^uint32(0)
@@ -134,13 +180,15 @@ func (f *solveFront) skipEmpty() {
 // Front erschöpft: alle erzeugten Aufgaben sind verarbeitet
 func (f *solveFront) exhausted() bool { return f.depth >= len(f.buckets) }
 
-// hängt eine neue Aufgabe an ihre Ziel-Tiefe an
-func (f *solveFront) enqueue(moves uint32, states []uint64, roomPortal uint64, path PathID) {
+// hängt eine neue Aufgabe an ihre Ziel-Tiefe an (key = Aufgaben-Schlüssel,
+// mitgeführt, damit der Dedup beim Abholen keinen Basis-Aufbau braucht -
+// bei LateDedup bestehen die Zeilen überwiegend aus Duplikaten)
+func (f *solveFront) enqueue(moves uint32, states []uint64, roomPortal uint64, path PathID, key uint64) {
 	for int(moves) >= len(f.buckets) {
 		f.buckets = append(f.buckets, nil)
 	}
 	bucket := append(f.buckets[moves], states...)
-	f.buckets[moves] = append(append(bucket, roomPortal), uint64(path))
+	f.buckets[moves] = append(append(append(bucket, roomPortal), uint64(path)), key)
 	f.created++
 }
 
@@ -199,6 +247,10 @@ type Solver struct {
 	baseEntry    soko.Wpos         // Eintritts-Feld der gerade expandierten Aufgabe
 	baseEntryDir byte              // Ankunfts-Richtung der gerade expandierten Aufgabe
 
+	// Saat-Phase (NewSolver): erzeugte Aufgaben werden auch bei LateDedup
+	// sofort in den Hash eingetragen (Saat-Anker, siehe LateDedup-Kommentar)
+	seeding bool
+
 	// Basis-Werte der gerade expandierten Aufgabe (einmal O(Räume), die
 	// Kandidaten schreiben sie per Delta fort)
 	basePath    PathID
@@ -244,7 +296,7 @@ func NewSolver(n *Network, maxMoves uint32, blk soko.BlockerCheck) (*Solver, err
 		rooms:      n.Rooms,
 		budget:     solveNoBudget,
 		paths:      NewPathStore(),
-		taskSize:   len(n.Rooms) + 2,
+		taskSize:   len(n.Rooms) + 3, // Zustände + RaumPortal + PathID + Aufgaben-Schlüssel
 		dirDepth:   -1,
 		importMemo: map[*PathStore]map[PathID]PathID{},
 	}
@@ -342,6 +394,7 @@ func NewSolver(n *Network, maxMoves uint32, blk soko.BlockerCheck) (*Solver, err
 
 	// Rückwärts-Verzeichnisse und Rückwärts-Saat (alle End-Varianten mit
 	// gelöstem Endzustand, zurückgerollt auf ihre Vor-Stellungen)
+	s.seeding = true
 	s.buildReverse()
 	s.seedBackward()
 
@@ -353,6 +406,7 @@ func NewSolver(n *Network, maxMoves uint32, blk soko.BlockerCheck) (*Solver, err
 		s.rebuildBaseBoxBits(states)
 	}
 	s.resolveTask(0, states, EmptyPath, startRoom, NoPortal)
+	s.seeding = false
 
 	// Steht das Ergebnis schon nach der Saat fest (z.B. nach einem Voll-Merge:
 	// nur noch End-Varianten, keine offenen Aufgaben), schließt Step(0) die
@@ -422,12 +476,11 @@ func (s *Solver) Step(maxTasks int) bool {
 }
 
 // prüft die Abbruchbedingungen: eine Front erschöpft (ihr Zustandsraum ist
-// innerhalb des Limits vollständig aufgezählt - Treffen wären beim Erzeugen
-// der jeweils späteren Kopie erkannt worden) oder die Tiefensumme übersteigt
-// das Limit (jede unentdeckte Lösung <= Limit zerfällt an einer Push-Grenze
-// in eine Vorwärts-Aufgabe unterhalb der Vorwärtstiefe und eine Rückwärts-
-// Aufgabe unterhalb der Rückwärtstiefe - beide wären erzeugt, die spätere
-// hätte das Treffen gemeldet)
+// innerhalb des Limits vollständig aufgezählt) oder die Tiefensumme
+// übersteigt das Limit (jede unentdeckte Lösung <= Limit zerfällt an einer
+// Push-Grenze in erkennbare Aufgaben beider Fronten - klassisch über die
+// Erzeugen-Einträge, bei LateDedup über das Nachbar-Grenzen-Argument samt
+// Saat-Anker, siehe den LateDedup-Kommentar oben)
 func (s *Solver) checkFinished() bool {
 	if s.fwd.exhausted() || s.bwd.exhausted() ||
 		uint64(s.fwd.depth)+uint64(s.bwd.depth) > s.limit() {
@@ -582,6 +635,30 @@ func (s *Solver) stepPath(list []chainStep, i int32) PathID {
 func (s *Solver) processTask(task []uint64) {
 	states := task[:len(s.rooms)]
 	roomPortal := task[len(s.rooms)]
+	k := task[len(s.rooms)+2] // mitgeführter Aufgaben-Schlüssel (enqueue)
+
+	// Dedup VOR jeder Basis-Rechnung (bei LateDedup ist der Duplikat-Skip
+	// der häufigste Fall - er kostet dank des mitgeführten Schlüssels nur
+	// einen Lookup)
+	if LateDedup {
+		// Ein Eintrag ohne Saat-Flag heißt, eine gleich gute oder billigere
+		// Kopie wurde bereits verarbeitet (BFS-Ordnung); ein Saat-Eintrag ist
+		// die eigene unverarbeitete Erzeugung und läuft durch. Sonst wird
+		// diese Kopie eingetragen und gegen die Gegentabelle geprüft (Meet
+		// der spät verarbeiteten Grenze).
+		if old, ok := s.fwd.hash[k]; ok && (old&seedRefFlag == 0 || refDepth(old) < uint64(s.fwd.depth)) {
+			s.fwd.skipped++
+			return
+		}
+		path := PathID(task[len(s.rooms)+1])
+		s.fwd.hash[k] = packRef(uint32(s.fwd.depth), path)
+		if ref, ok := s.bwd.hash[k]; ok {
+			s.tryMeet(path, PathID(ref), uint64(s.fwd.depth)+refDepth(ref))
+		}
+	} else if s.fwd.hash[k]>>32 < uint64(s.fwd.depth) {
+		s.fwd.skipped++ // eine billigere Kopie wurde bereits eingetragen/verarbeitet
+		return
+	}
 
 	// Basis-Werte in einem Durchlauf (Hash, Untergrenzen-Summe, Ungelöst-Zähler)
 	var statesHash, remainSum uint64
@@ -592,10 +669,6 @@ func (s *Solver) processTask(task []uint64) {
 		if state != 0 {
 			nonZero++
 		}
-	}
-	if s.fwd.hash[taskKey(statesHash, roomPortal)]>>32 < uint64(s.fwd.depth) {
-		s.fwd.skipped++ // eine billigere Kopie wurde bereits eingetragen/verarbeitet
-		return
 	}
 	s.baseHash, s.baseRemain, s.baseNonZero = statesHash, remainSum, nonZero
 
@@ -817,8 +890,18 @@ func (s *Solver) emitPush(d uint32, states []uint64, list []chainStep, i int32) 
 	}
 	roomPortal := uint64(toRoom.Index)<<32 | portalIdx
 	k := taskKey(newHash, roomPortal)
-	if old, ok := s.fwd.hash[k]; ok && old>>32 <= endMoves {
-		return
+	// LateDedup: der Hash enthält Verarbeitete (Treffer = schon abgearbeitet,
+	// die Kopie ist sinnlos) und Saat-Anker (verwerfen, wenn nicht schlechter);
+	// Duplikate unverarbeiteter Stellungen erkennt erst processTask.
+	// Klassisch: beste bekannte Kopie.
+	if old, ok := s.fwd.hash[k]; ok {
+		if LateDedup {
+			if old&seedRefFlag == 0 || refDepth(old) <= endMoves {
+				return
+			}
+		} else if old>>32 <= endMoves {
+			return
+		}
 	}
 
 	// Aufgaben-Filter (Blocker + Regeln): beweisbar tote Stellungen entstehen
@@ -833,7 +916,11 @@ func (s *Solver) emitPush(d uint32, states []uint64, list []chainStep, i int32) 
 
 	// erst jetzt wird es teuer: Laufweg materialisieren, Zustände kopieren
 	path := s.paths.Concat(s.stepPath(list, i), s.importPath(st.room, v.Path))
-	s.fwd.hash[k] = packRef(uint32(endMoves), path)
+	if !LateDedup {
+		s.fwd.hash[k] = packRef(uint32(endMoves), path)
+	} else if s.seeding {
+		s.fwd.hash[k] = packRef(uint32(endMoves), path) | seedRefFlag // Saat-Anker
+	}
 	newStates := append(s.stateBuf[:0], states...)
 	for _, ch := range changes {
 		newStates[ch.idx] = ch.state
@@ -842,9 +929,9 @@ func (s *Solver) emitPush(d uint32, states []uint64, list []chainStep, i int32) 
 	// Fronten-Treffen: kennt die Rückwärtsfront dieselbe Stellung, ergibt
 	// Vorwärts- plus Rückwärtsweg eine Lösungs-Kandidatin
 	if ref, ok := s.bwd.hash[k]; ok {
-		s.tryMeet(path, PathID(ref), endMoves+ref>>32)
+		s.tryMeet(path, PathID(ref), endMoves+refDepth(ref))
 	}
-	s.fwd.enqueue(uint32(endMoves), newStates, roomPortal, path)
+	s.fwd.enqueue(uint32(endMoves), newStates, roomPortal, path, k)
 }
 
 // prüft eine Treff-Kandidatin der beiden Fronten: der zusammengesetzte Weg

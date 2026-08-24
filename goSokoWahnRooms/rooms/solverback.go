@@ -125,14 +125,31 @@ func (s *Solver) processTaskBackward(task []uint64) {
 	states := task[:len(s.rooms)]
 	roomPortal := task[len(s.rooms)]
 
+	k := task[len(s.rooms)+2] // mitgeführter Aufgaben-Schlüssel (enqueue)
+
+	// Dedup VOR jeder Basis-Rechnung (siehe processTask)
+	if LateDedup {
+		// Eintrag ohne Saat-Flag = schon verarbeitet; sonst eintragen und
+		// das Fronten-Treffen gegen den Vorwärts-Hash prüfen (Meet der spät
+		// verarbeiteten Grenze)
+		if old, ok := s.bwd.hash[k]; ok && (old&seedRefFlag == 0 || refDepth(old) < uint64(s.bwd.depth)) {
+			s.bwd.skipped++
+			return
+		}
+		path := PathID(task[len(s.rooms)+1])
+		s.bwd.hash[k] = packRef(uint32(s.bwd.depth), path)
+		if ref, ok := s.fwd.hash[k]; ok {
+			s.tryMeet(PathID(ref), path, refDepth(ref)+uint64(s.bwd.depth))
+		}
+	} else if s.bwd.hash[k]>>32 < uint64(s.bwd.depth) {
+		s.bwd.skipped++ // eine billigere Kopie wurde bereits eingetragen/verarbeitet
+		return
+	}
+
 	var statesHash, remainSum uint64
 	for i, state := range states {
 		statesHash ^= stateMix(uint32(i), state)
 		remainSum += uint64(s.bwd.remain[i][state])
-	}
-	if s.bwd.hash[taskKey(statesHash, roomPortal)]>>32 < uint64(s.bwd.depth) {
-		s.bwd.skipped++ // eine billigere Kopie wurde bereits eingetragen/verarbeitet
-		return
 	}
 	s.basePath = PathID(task[len(s.rooms)+1])
 	s.baseHash, s.baseRemain = statesHash, remainSum
@@ -316,8 +333,17 @@ func (s *Solver) emitBackTask(depth uint64, states []uint64, changes []stateChan
 		return
 	}
 	key := taskKey(newHash, roomPortal)
-	if old, ok := s.bwd.hash[key]; ok && old>>32 <= depth {
-		return
+	// LateDedup: Eintrag ohne Saat-Flag = schon verarbeitet, Saat-Eintrag
+	// verwerfen wenn nicht schlechter (siehe emitPush); klassisch: beste
+	// bekannte Kopie
+	if old, ok := s.bwd.hash[key]; ok {
+		if LateDedup {
+			if old&seedRefFlag == 0 || refDepth(old) <= depth {
+				return
+			}
+		} else if old>>32 <= depth {
+			return
+		}
 	}
 
 	// Aufgaben-Filter (Pull-Regeln + Blocker): kann die Vorwärtssuche diese
@@ -330,16 +356,20 @@ func (s *Solver) emitBackTask(depth uint64, states []uint64, changes []stateChan
 
 	// erst jetzt wird es teuer: Restweg materialisieren, Zustände kopieren
 	path := s.stepPathBack(list, i)
-	s.bwd.hash[key] = packRef(uint32(depth), path)
+	if !LateDedup {
+		s.bwd.hash[key] = packRef(uint32(depth), path)
+	} else if s.seeding {
+		s.bwd.hash[key] = packRef(uint32(depth), path) | seedRefFlag // Saat-Anker
+	}
 	newStates := append(s.stateBuf[:0], states...)
 	for _, ch := range changes {
 		newStates[ch.idx] = ch.state // sequenziell: die letzte Änderung je Raum gewinnt
 	}
 	s.stateBuf = newStates
 	if ref, ok := s.fwd.hash[key]; ok {
-		s.tryMeet(PathID(ref), path, ref>>32+depth)
+		s.tryMeet(PathID(ref), path, refDepth(ref)+depth)
 	}
-	s.bwd.enqueue(uint32(depth), newStates, roomPortal, path)
+	s.bwd.enqueue(uint32(depth), newStates, roomPortal, path, key)
 }
 
 // Restweg ab dem Eintritt in das Ketten-Glied i bis zum gelösten Level -
